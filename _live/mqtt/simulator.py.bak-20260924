@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+三相功率模拟数据源（部署联调用）
+模拟三相电表按 2 秒周期上报：相电压/相电流/相有功/相无功/功率因数/频率/线电压。
+真实设备接入后：systemctl stop powermon-simulator 并 disable 即可。
+"""
+import json
+import math
+import os
+import random
+import time
+
+import paho.mqtt.client as mqtt
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(BASE_DIR, '..', 'config', 'settings.json'), encoding='utf-8') as f:
+    CFG = json.load(f)
+
+MQTT_CFG = CFG['mqtt']
+PREFIX = str(MQTT_CFG.get('topic_prefix', 'powermon')).strip('/')
+
+DEVICES = [
+    {'id': 'PM-001', 'base_kw': 48.0, 'phase': 0.0},
+    {'id': 'PM-002', 'base_kw': 33.0, 'phase': 2.1},
+]
+
+T0 = time.time()
+
+
+def jitter(v, pct):
+    return v * (1 + random.uniform(-pct, pct))
+
+
+def make_payload(dev, t):
+    # 负载按昼夜正弦波动 + 随机抖动
+    load_factor = 0.72 + 0.25 * math.sin(t / 900 + dev['phase']) + random.uniform(-0.03, 0.03)
+    pf = max(0.80, min(0.99, 0.92 + 0.05 * math.sin(t / 600 + dev['phase']) + random.uniform(-0.01, 0.01)))
+
+    p_phase = dev['base_kw'] * load_factor / 3.0
+    data = {}
+    s_total = 0.0
+    for i, ph in enumerate(('a', 'b', 'c')):
+        u = jitter(220 + (1.5 if i == 2 else 0), 0.01)          # 相电压 ~220V
+        s_ph = p_phase / max(pf, 0.5)                            # 视在功率
+        cur = s_ph * 1000.0 / u                                  # 相电流
+        p = p_phase * jitter(1, 0.04)
+        q = math.sqrt(max(max(s_ph, p) ** 2 - p ** 2, 0))
+        data['u' + ph] = round(u, 1)
+        data['i' + ph] = round(cur, 2)
+        data['p' + ph] = round(p, 3)
+        data['q' + ph] = round(q, 3)
+        s_total += s_ph
+    p_total = (data['pa'] + data['pb'] + data['pc'])
+    q_total = math.sqrt(max(s_total ** 2 - p_total ** 2, 0))
+    data.update({
+        'p_total': round(p_total, 3),
+        'q_total': round(q_total, 3),
+        'pf': round(pf, 3),
+        'freq': round(50 + random.uniform(-0.05, 0.05), 3),
+        'uab': round(jitter(math.sqrt(3) * 220, 0.005), 1),
+        'ubc': round(jitter(math.sqrt(3) * 220, 0.005), 1),
+        'uca': round(jitter(math.sqrt(3) * 220, 0.005), 1),
+    })
+    return data
+
+
+def main():
+    client = mqtt.Client(client_id='powermon-simulator')
+    if MQTT_CFG.get('user'):
+        client.username_pw_set(MQTT_CFG['user'], MQTT_CFG.get('pass'))
+    client.connect(MQTT_CFG['host'], int(MQTT_CFG['port']), keepalive=60)
+    client.loop_start()
+    print('powermon simulator publishing to %s/+/data ...' % PREFIX)
+    n = 0
+    while True:
+        t = time.time() - T0
+        for dev in DEVICES:
+            payload = json.dumps(make_payload(dev, t))
+            client.publish('%s/%s/data' % (PREFIX, dev['id']), payload, qos=1)
+        n += 1
+        if n % 30 == 0:
+            print('published %d rounds' % n)
+        time.sleep(2)
+
+
+if __name__ == '__main__':
+    main()

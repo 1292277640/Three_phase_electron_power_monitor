@@ -1,0 +1,19 @@
+{
+  "db": {
+    "host": "127.0.0.1",
+    "port": 3306,
+    "name": "power_monitor",
+    "user": "power_app",
+    "pass": "PowerApp_2026"
+  },
+  "mqtt": {
+    "host": "127.0.0.1",
+    "port": 1883,
+    "user": "powersub",
+    "pass": "KKxhzBUUwnmn2yYSc-Wh-3azJFoUIIrR",
+    "topic_prefix": "powermon"
+  },
+  "demo": {
+    "hide_unmetered": true
+  }
+}

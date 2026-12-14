@@ -1,0 +1,11 @@
+[Unit]
+Description=PowerMon simulated three-phase meter (demo data source)
+After=network.target mosquitto.service powermon-subscriber.service
+
+[Service]
+ExecStart=/usr/bin/python3 /var/www/powermon/mqtt/simulator.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

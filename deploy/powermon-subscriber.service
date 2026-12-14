@@ -1,0 +1,11 @@
+[Unit]
+Description=PowerMon MQTT subscriber (MQTT -> MariaDB, three-phase power)
+After=network.target mariadb.service mosquitto.service
+
+[Service]
+ExecStart=/usr/bin/python3 /var/www/powermon/mqtt/subscriber.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

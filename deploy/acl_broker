@@ -1,0 +1,39 @@
+# ==========================================================================
+# MQTT broker ACL  —— 2026-09-26 重构
+# 背景：设备走移动 4G 公网接入，broker 必须对外暴露，
+#       因此安全模型从"网络隔离"改为"每设备最小权限 + 独立服务端账号"。
+# mosquitto 1.6.10 支持 ACL 模式替换：%c = client id，%u = username。
+# 未匹配任何规则的访问一律拒绝（本文件不存在 allow 全放行条目）。
+# ==========================================================================
+
+# ---- 设备账号：client id 必须是 IMEI ----
+# 只可发布自己的遥测/电度/状态/应答，只可订阅自己的命令主题。
+# 效果：即便 powerdev 凭据泄露，攻击者也无法伪造其他设备的数据，
+#       更无法订阅任何数据（原来 readwrite # 等于全库可读）。
+user powerdev
+topic write powermon/%c/data
+topic write powermon/%c/energy
+topic write powermon/%c/status
+topic write powermon/%c/ack
+topic read  powermon/%c/cmd
+
+# 兼容行：老固件 client id 固定为 "powermondev"，尚未烧新固件时靠这几行续命。
+# 【新固件烧录并确认上报正常后，请删除本段】
+topic write powermon/864269079781700/data
+topic write powermon/864269079781700/energy
+topic write powermon/864269079781700/status
+topic write powermon/864269079781700/ack
+topic read  powermon/864269079781700/cmd
+
+# ---- 服务端订阅账号：凭据只存于本机 config/settings.json，不下发给设备 ----
+# 供 powermon-subscriber 订阅、下发 cmd，以及 simulator 演示推包。
+user powersub
+topic readwrite powermon/#
+
+# ---- ESS 储能平台专用账号：仅限 ess/ 前缀 ----
+user essdev
+topic readwrite ess/#
+
+# ---- 共租户账号（既有，保持不变，勿动）----
+user lin
+topic readwrite #

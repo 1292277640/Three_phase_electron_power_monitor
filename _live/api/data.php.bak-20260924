@@ -1,0 +1,210 @@
+<?php
+/**
+ * 三相用电功率监控 - 数据接口
+ * GET api/data.php?action=latest              全部设备最新数据
+ * GET api/data.php?action=history&device=PM-001&minutes=60  历史曲线
+ */
+header('Content-Type: application/json; charset=utf-8');
+header('Cache-Control: no-store');
+
+date_default_timezone_set('Asia/Shanghai');
+
+$configFile = __DIR__ . '/../config/settings.json';
+if (!is_readable($configFile)) {
+    http_response_code(500);
+    exit(json_encode(['ok' => false, 'error' => 'config not readable']));
+}
+$cfg = json_decode(file_get_contents($configFile), true);
+$c = $cfg['db'];
+
+mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
+try {
+    $db = new mysqli($c['host'], $c['user'], $c['pass'], $c['name'], (int)$c['port']);
+    $db->set_charset('utf8');
+} catch (Throwable $e) {
+    http_response_code(500);
+    exit(json_encode(['ok' => false, 'error' => 'db connect failed']));
+}
+
+$action = $_GET['action'] ?? 'latest';
+$device = isset($_GET['device']) ? trim($_GET['device']) : '';
+$METRICS = ['ua','ub','uc','ia','ib','ic','pa','pb','pc','p_total','qa','qb','qc','q_total','pf','freq','uab','ubc','uca'];
+
+function out($data) { echo json_encode(['ok' => true] + $data, JSON_UNESCAPED_UNICODE); }
+
+/** 单日统计：有功峰值/时刻、无功峰值/时刻、谷值/时刻、平均值 */
+function day_stat($db, $device, $start, $end) {
+    $res = ['peak_p' => null, 'peak_p_time' => null,
+            'peak_q' => null, 'peak_q_time' => null,
+            'valley_p' => null, 'valley_p_time' => null, 'avg_p' => null];
+
+    $st = $db->prepare("SELECT ts, p_total FROM history
+        WHERE device_id=? AND ts BETWEEN ? AND ? AND p_total IS NOT NULL
+        ORDER BY p_total DESC LIMIT 1");
+    $st->bind_param('iss', $device, $start, $end);
+    $st->execute();
+    if ($r = $st->get_result()->fetch_assoc()) {
+        $res['peak_p'] = round((float)$r['p_total'], 3);
+        $res['peak_p_time'] = $r['ts'];
+    }
+
+    $st = $db->prepare("SELECT ts, q_total FROM history
+        WHERE device_id=? AND ts BETWEEN ? AND ? AND q_total IS NOT NULL
+        ORDER BY q_total DESC LIMIT 1");
+    $st->bind_param('iss', $device, $start, $end);
+    $st->execute();
+    if ($r = $st->get_result()->fetch_assoc()) {
+        $res['peak_q'] = round((float)$r['q_total'], 3);
+        $res['peak_q_time'] = $r['ts'];
+    }
+
+    $st = $db->prepare("SELECT ts, p_total FROM history
+        WHERE device_id=? AND ts BETWEEN ? AND ? AND p_total IS NOT NULL
+        ORDER BY p_total ASC LIMIT 1");
+    $st->bind_param('iss', $device, $start, $end);
+    $st->execute();
+    if ($r = $st->get_result()->fetch_assoc()) {
+        $res['valley_p'] = round((float)$r['p_total'], 3);
+        $res['valley_p_time'] = $r['ts'];
+    }
+
+    $st = $db->prepare("SELECT AVG(p_total) a FROM history
+        WHERE device_id=? AND ts BETWEEN ? AND ? AND p_total IS NOT NULL");
+    $st->bind_param('iss', $device, $start, $end);
+    $st->execute();
+    if ($r = $st->get_result()->fetch_assoc()) {
+        $res['avg_p'] = $r['a'] === null ? null : round((float)$r['a'], 3);
+    }
+    return $res;
+}
+
+try {
+    if ($action === 'latest') {
+        $sql = "SELECT d.device_id, d.name, d.location,
+                       r.updated_at, r.ua, r.ub, r.uc, r.ia, r.ib, r.ic,
+                       r.pa, r.pb, r.pc, r.p_total, r.qa, r.qb, r.qc, r.q_total,
+                       r.pf, r.freq, r.uab, r.ubc, r.uca, d.last_seen
+                FROM devices d
+                LEFT JOIN realtime r ON r.device_id = d.device_id
+                ORDER BY d.device_id";
+        $res = $db->query($sql);
+        $devices = [];
+        $now = time();
+        while ($row = $res->fetch_assoc()) {
+            $ts = $row['last_seen'] ? strtotime($row['last_seen']) : 0;
+            $row['online'] = ($now - $ts) <= 30 && $ts > 0;
+            foreach ($METRICS as $m) {
+                $row[$m] = $row[$m] === null ? null : round((float)$row[$m], 3);
+            }
+            $devices[] = $row;
+        }
+        out(['devices' => $devices, 'server_time' => date('Y-m-d H:i:s')]);
+
+    } elseif ($action === 'history') {
+        if ($device === '') {
+            http_response_code(400);
+            exit(json_encode(['ok' => false, 'error' => 'device required']));
+        }
+        $minutes = isset($_GET['minutes']) ? (int)$_GET['minutes'] : 60;
+        if ($minutes < 1) $minutes = 60;
+        if ($minutes > 1440) $minutes = 1440;
+
+        // 数据点过多时按时间粒度聚合（最多返回约 720 点）
+        $span = $minutes * 60;
+        $step = max(1, (int)ceil($span / 720));
+        $st = $db->prepare(
+            "SELECT DATE_FORMAT(FROM_UNIXTIME(UNIX_TIMESTAMP(ts) DIV ? * ?), '%H:%i:%s') AS t,
+                    MAX(ts) AS ts,
+                    AVG(ua) ua, AVG(ub) ub, AVG(uc) uc,
+                    AVG(ia) ia, AVG(ib) ib, AVG(ic) ic,
+                    AVG(pa) pa, AVG(pb) pb, AVG(pc) pc, AVG(p_total) p_total,
+                    AVG(qa) qa, AVG(qb) qb, AVG(qc) qc, AVG(q_total) q_total,
+                    AVG(pf) pf, AVG(freq) freq,
+                    AVG(uab) uab, AVG(ubc) ubc, AVG(uca) uca
+             FROM history
+             WHERE device_id = ? AND ts >= NOW() - INTERVAL ? MINUTE
+             GROUP BY UNIX_TIMESTAMP(ts) DIV ? * ?
+             ORDER BY ts");
+        $div = $step; $mul = $step;
+        $st->bind_param('iisiii', $div, $mul, $device, $minutes, $div, $mul);
+        $st->execute();
+        $res = $st->get_result();
+        $rows = [];
+        while ($r = $res->fetch_assoc()) {
+            $item = ['t' => $r['ts']];
+            foreach ($METRICS as $m) {
+                $item[$m] = $r[$m] === null ? null : round((float)$r[$m], 3);
+            }
+            $rows[] = $item;
+        }
+        out(['device' => $device, 'minutes' => $minutes, 'points' => $rows]);
+
+    } elseif ($action === 'daily') {
+        // 按日查看：全天曲线（2分钟聚合）+ 峰值/谷值/均值统计
+        if ($device === '') {
+            http_response_code(400);
+            exit(json_encode(['ok' => false, 'error' => 'device required']));
+        }
+        $date = isset($_GET['date']) ? trim($_GET['date']) : date('Y-m-d');
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date)) {
+            http_response_code(400);
+            exit(json_encode(['ok' => false, 'error' => 'bad date']));
+        }
+        $start = $date . ' 00:00:00';
+        $end   = $date . ' 23:59:59';
+
+        $step = 120; // 全天约720点
+        // 总功率按区间最大值聚合（与峰值统计口径一致），电压/电流/功率因数按均值
+        $st = $db->prepare(
+            "SELECT DATE_FORMAT(MIN(ts), '%H:%i') t,
+                    AVG(ua) ua, AVG(ub) ub, AVG(uc) uc,
+                    AVG(ia) ia, AVG(ib) ib, AVG(ic) ic,
+                    MAX(p_total) p_total, MAX(q_total) q_total, AVG(pf) pf
+             FROM history
+             WHERE device_id = ? AND ts BETWEEN ? AND ?
+             GROUP BY UNIX_TIMESTAMP(ts) DIV ? * ?
+             ORDER BY MIN(ts)");
+        $st->bind_param('issii', $device, $start, $end, $step, $step);
+        $st->execute();
+        $res = $st->get_result();
+        $rows = [];
+        while ($r = $res->fetch_assoc()) {
+            $item = ['t' => $r['t']];
+            foreach (['ua','ub','uc','ia','ib','ic','p_total','q_total','pf'] as $m) {
+                $item[$m] = $r[$m] === null ? null : round((float)$r[$m], 3);
+            }
+            $rows[] = $item;
+        }
+        $stat = day_stat($db, $device, $start, $end);
+        $stat['date'] = $date;
+        $stat['points'] = $rows;
+        out($stat);
+
+    } elseif ($action === 'daily_peaks') {
+        // 近 N 天每日峰值（默认7天）
+        if ($device === '') {
+            http_response_code(400);
+            exit(json_encode(['ok' => false, 'error' => 'device required']));
+        }
+        $days = isset($_GET['days']) ? (int)$_GET['days'] : 7;
+        $days = max(1, min(31, $days));
+        $rows = [];
+        for ($i = $days - 1; $i >= 0; $i--) {
+            $d = date('Y-m-d', strtotime("-$i day"));
+            $s = $d . ' 00:00:00';
+            $e = $d . ' 23:59:59';
+            $st = day_stat($db, $device, $s, $e);
+            $rows[] = ['date' => $d,
+                       'peak_p' => $st['peak_p'], 'peak_p_time' => $st['peak_p_time'],
+                       'valley_p' => $st['valley_p'], 'avg_p' => $st['avg_p']];
+        }
+        out(['device' => $device, 'days' => $rows]);
+
+    } else {
+        http_response_code(400);
+        exit(json_encode(['ok' => false, 'error' => 'unknown action']));
+    }
+} catch (Throwable $e) {
+    http_response_code(500);
+    echo json_encode(['ok' => false, 'error' => 'query failed']);
+}
